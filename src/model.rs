@@ -253,6 +253,33 @@ pub fn normalize_user_input_path(raw: &str) -> String {
     s.to_string()
 }
 
+pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 7 {
+        return path.to_string();
+    }
+
+    if let Some(sep_idx) = chars.iter().rposition(|&c| c == '\\' || c == '/') {
+        let tail_len = chars.len() - sep_idx;
+        if tail_len + 6 <= max_chars {
+            let head_len = max_chars - 3 - tail_len;
+            let mut out = String::with_capacity(max_chars + 4);
+            out.extend(&chars[..head_len]);
+            out.push_str("...");
+            out.extend(&chars[sep_idx..]);
+            return out;
+        }
+    }
+
+    let head_len = (max_chars - 3) / 2;
+    let tail_len = max_chars - 3 - head_len;
+    let mut out = String::with_capacity(max_chars + 4);
+    out.extend(&chars[..head_len]);
+    out.push_str("...");
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
+}
+
 pub fn display_clean_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
@@ -751,6 +778,29 @@ mod tests {
         assert!(is_executable_or_system_file(std::path::Path::new(r"C:\app\drv.sys")));
         assert!(!is_executable_or_system_file(std::path::Path::new(r"C:\fotos\img.jpg")));
         assert!(!is_executable_or_system_file(std::path::Path::new(r"C:\docs\readme")));
+    }
+
+    #[test]
+    fn test_middle_truncate_path() {
+        assert_eq!(middle_truncate_path(r"D:\a\b.txt", 40), r"D:\a\b.txt");
+        let deep = r"D:\Proyectos\Documentos\2026\CarpetaMuyLarga\informe_final.pdf";
+        let trunc = middle_truncate_path(deep, 35);
+        assert!(trunc.starts_with(r"D:\Proyectos"));
+        assert!(trunc.contains("..."));
+        assert!(trunc.ends_with(r"\informe_final.pdf"));
+        assert!(trunc.chars().count() <= 35);
+
+        let long_name = r"D:\a\nombre_de_archivo_extremadamente_largo_sin_espacios_ni_barras.bin";
+        let trunc_long = middle_truncate_path(long_name, 25);
+        assert!(trunc_long.contains("..."));
+        assert!(trunc_long.ends_with(".bin"));
+        assert_eq!(trunc_long.chars().count(), 25);
+
+        let unicode = r"D:\Años\Subcarpeta日本語\archivo_ñ_测试.txt";
+        let trunc_uni = middle_truncate_path(unicode, 28);
+        assert!(trunc_uni.contains("..."));
+        assert!(trunc_uni.ends_with(r"\archivo_ñ_测试.txt"));
+        assert!(trunc_uni.chars().count() <= 28);
     }
 
     #[test]

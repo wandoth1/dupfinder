@@ -13,8 +13,9 @@ use crate::deleter::{delete_files, list_available_drives, reveal_in_explorer};
 use crate::model::{
     apply_keep_newest_indices, apply_keep_oldest_indices, apply_keep_shortest_path_indices,
     clear_selection_indices, display_clean_path, format_bytes, is_executable_or_system_file,
-    normalize_user_input_path, prune_deleted, sort_groups, DeleteMode, DeleteReport, DeleteTarget,
-    DuplicateGroup, ScanOptions, ScanPhase, ScanProgress, ScanResult, SortOrder,
+    middle_truncate_path, normalize_user_input_path, prune_deleted, sort_groups, DeleteMode,
+    DeleteReport, DeleteTarget, DuplicateGroup, ScanOptions, ScanPhase, ScanProgress, ScanResult,
+    SortOrder,
 };
 use crate::scanner::{is_protected_os_or_program_dir, scan_duplicates};
 
@@ -1096,7 +1097,7 @@ impl DupFinderApp {
                 }
                 if fq.is_some()
                     && ui
-                        .small_button("✕")
+                        .small_button("×")
                         .on_hover_text("Limpiar filtro")
                         .clicked()
                 {
@@ -1265,15 +1266,23 @@ impl DupFinderApp {
                                             file.name
                                         )
                                     };
+                                    let avail = (ui.available_width() - 190.0).max(120.0);
+                                    let max_chars = (avail / 7.5).floor().max(16.0) as usize;
+                                    let shown_path = middle_truncate_path(&display_path, max_chars);
                                     let row_matches_filter =
                                         fq.map_or(true, |q| file.search_key.contains(q));
-                                    let mut path_text = RichText::new(display_path)
+                                    let mut path_text = RichText::new(shown_path)
                                         .monospace()
                                         .size(12.0);
-                                    if !row_matches_filter {
-                                        path_text = path_text.color(Color32::GRAY);
+                                    if fq.is_some() {
+                                        if row_matches_filter {
+                                            path_text =
+                                                path_text.color(ui.visuals().strong_text_color());
+                                        } else {
+                                            path_text =
+                                                path_text.color(ui.visuals().weak_text_color());
+                                        }
                                     }
-                                    let avail = (ui.available_width() - 190.0).max(120.0);
                                     ui.add_sized(
                                         [avail, 18.0],
                                         egui::Label::new(path_text).truncate(),

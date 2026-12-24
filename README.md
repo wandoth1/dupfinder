@@ -43,3 +43,7 @@ cargo test
 cargo build --release
 .\target\release\dupfinder.exe
 ```
+
+## Limitaciones conocidas
+
+- **Tamaños desactualizados en enlaces duros (hardlinks)**: en la Etapa 1, el escáner descarta archivos con tamaño único usando los metadatos cacheados de `WIN32_FIND_DATAW` antes de abrirlos (para mantener el máximo rendimiento). Si un archivo fue modificado a través de otro enlace duro NTFS y el tamaño desactualizado en esa entrada de directorio resulta ser único, la Etapa 1 lo omitirá antes de que la Etapa 2 pueda abrirlo y leer su tamaño real. Si el tamaño desactualizado coincide con algún otro archivo candidato, la Etapa 2 sí detectará la diferencia y lo reagrupará (o reportará como omitido) según su tamaño real.
