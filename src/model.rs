@@ -282,122 +282,28 @@ pub fn common_dir_prefix(paths: &[String]) -> String {
 }
 
 pub fn truncate_path_in_group(path: &str, common_prefix: &str, max_chars: usize) -> String {
-    let total_chars = path.chars().count();
-    if total_chars <= max_chars || max_chars < 7 {
-        return path.to_string();
-    }
-
-    if common_prefix.is_empty() || !path.starts_with(common_prefix) {
-        return middle_truncate_path(path, max_chars);
-    }
-
-    let prefix_chars: Vec<char> = common_prefix.chars().collect();
-    let rest_str = &path[common_prefix.len()..];
-    let rest_chars: Vec<char> = rest_str.chars().collect();
-
-    if let Some(sep1) = rest_chars.iter().position(|&c| c == '\\' || c == '/') {
-        let sep = rest_chars[sep1];
-        let distinct_dir: String = rest_chars[..sep1].iter().collect();
-        let after_dir_chars = &rest_chars[sep1 + 1..];
-        let after_dir: String = after_dir_chars.iter().collect();
-
-        let (mid_connector, filename) =
-            if let Some(last_sep) = after_dir_chars.iter().rposition(|&c| c == '\\' || c == '/') {
-                let name: String = after_dir_chars[last_sep + 1..].iter().collect();
-                (format!("{sep}...{sep}"), name)
-            } else {
-                (sep.to_string(), after_dir.clone())
-            };
-
-        // Case A: full common prefix + distinct dir + ... + filename fits
-        let candidate_full = format!("{common_prefix}{distinct_dir}{mid_connector}{filename}");
-        if candidate_full.chars().count() <= max_chars {
-            return candidate_full;
-        }
-
-        // Case B: inicio...\PrimeraCarpetaDistinta\...\archivo.ext (or ...\PrimeraCarpetaDistinta\...\archivo.ext)
-        let fixed_suffix = format!("{sep}{distinct_dir}{mid_connector}{filename}");
-        let fixed_len = fixed_suffix.chars().count();
-        if fixed_len + 6 <= max_chars {
-            let head_len = (max_chars - 3 - fixed_len).min(prefix_chars.len());
-            let head: String = prefix_chars[..head_len].iter().collect();
-            return format!("{head}...{fixed_suffix}");
-        }
-        if fixed_len + 3 <= max_chars {
-            return format!("...{fixed_suffix}");
-        }
-
-        // Case C: ...\PrimeraCarpetaDistinta\<middle-truncated remainder keeping filename end>
-        let anchor = format!("...{sep}{distinct_dir}{sep}");
-        let anchor_len = anchor.chars().count();
-        if anchor_len + 7 <= max_chars {
-            let rem = max_chars - anchor_len;
-            let head_rem = (rem - 3) / 3;
-            let tail_rem = rem - 3 - head_rem;
-            let r_head: String = after_dir_chars[..head_rem].iter().collect();
-            let r_tail: String = after_dir_chars[after_dir_chars.len() - tail_rem..].iter().collect();
-            return format!("{anchor}{r_head}...{r_tail}");
-        }
-
-        // Extreme fallback when distinct_dir itself is longer than max_chars
-        let lead = format!("...{sep}");
-        let lead_len = lead.chars().count();
-        if lead_len + 6 <= max_chars {
-            let budget = max_chars - lead_len - 3;
-            let d_chars: Vec<char> = distinct_dir.chars().collect();
-            let f_chars: Vec<char> = filename.chars().collect();
-            let d_take = (budget / 2).min(d_chars.len());
-            let f_take = (budget - d_take).min(f_chars.len());
-            let d_part: String = d_chars[..d_take].iter().collect();
-            let f_part: String = f_chars[f_chars.len() - f_take..].iter().collect();
-            return format!("{lead}{d_part}...{f_part}");
-        }
-        return middle_truncate_path(path, max_chars);
-    }
-
-    // Copies live in the same directory with different filenames
-    let fixed_suffix = format!("{sep_str}{rest_str}", sep_str = if prefix_chars.last() == Some(&'/') { "/" } else { "\\" });
-    let fixed_len = fixed_suffix.chars().count();
-    if fixed_len + 6 <= max_chars {
-        let head_len = (max_chars - 3 - fixed_len).min(prefix_chars.len());
-        let head: String = prefix_chars[..head_len].iter().collect();
-        return format!("{head}...{fixed_suffix}");
-    }
-    let lead = if prefix_chars.last() == Some(&'/') {
-        ".../"
-    } else {
-        "...\\"
-    };
-    let rem = max_chars.saturating_sub(lead.chars().count());
-    let truncated_rest = middle_truncate_path(rest_str, rem);
-    format!("{lead}{truncated_rest}")
-}
-
-pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
-    if chars.len() <= max_chars || max_chars < 7 {
+    if chars.len() <= max_chars || max_chars < 16 {
         return path.to_string();
     }
+    let prefix_len = if path.starts_with(common_prefix) {
+        common_prefix.chars().count()
+    } else {
+        0
+    };
+    // Lo que distingue a esta copia, empezando en la última «\» compartida.
+    let rest = &chars[prefix_len.saturating_sub(1)..];
+    let text = |c: &[char]| c.iter().collect::<String>();
 
-    if let Some(sep_idx) = chars.iter().rposition(|&c| c == '\\' || c == '/') {
-        let tail_len = chars.len() - sep_idx;
-        if tail_len + 6 <= max_chars {
-            let head_len = max_chars - 3 - tail_len;
-            let mut out = String::with_capacity(max_chars + 4);
-            out.extend(&chars[..head_len]);
-            out.push_str("...");
-            out.extend(&chars[sep_idx..]);
-            return out;
-        }
+    if prefix_len > 0 && rest.len() + 3 <= max_chars {
+        let head = &chars[..max_chars - 3 - rest.len()];
+        return format!("{}...{}", text(head), text(rest));
     }
-
-    let head_len = (max_chars - 3) / 2;
-    let tail_len = max_chars - 3 - head_len;
-    let mut out = String::with_capacity(max_chars + 4);
-    out.extend(&chars[..head_len]);
-    out.push_str("...");
-    out.extend(&chars[chars.len() - tail_len..]);
-    out
+    let lead = if prefix_len > 0 { "..." } else { "" };
+    let budget = max_chars - lead.len() - 3;
+    let head_len = budget / 2;
+    let tail = &rest[rest.len() - (budget - head_len)..];
+    format!("{lead}{}...{}", text(&rest[..head_len]), text(tail))
 }
 
 pub fn display_clean_path(path: &std::path::Path) -> String {
@@ -950,26 +856,56 @@ mod tests {
     }
 
     #[test]
-    fn test_middle_truncate_path() {
-        assert_eq!(middle_truncate_path(r"D:\a\b.txt", 40), r"D:\a\b.txt");
-        let deep = r"D:\Proyectos\Documentos\2026\CarpetaMuyLarga\informe_final.pdf";
-        let trunc = middle_truncate_path(deep, 35);
-        assert!(trunc.starts_with(r"D:\Proyectos"));
-        assert!(trunc.contains("..."));
-        assert!(trunc.ends_with(r"\informe_final.pdf"));
-        assert!(trunc.chars().count() <= 35);
+    fn test_truncate_path_in_group_three_copies_shared_first_dir() {
+        let long_name =
+            "documento_especificacion_tecnica_proyecto_duplicados_revision_final_2026_v01.pdf";
+        assert_eq!(long_name.chars().count(), 80);
 
-        let long_name = r"D:\a\nombre_de_archivo_extremadamente_largo_sin_espacios_ni_barras.bin";
-        let trunc_long = middle_truncate_path(long_name, 25);
-        assert!(trunc_long.contains("..."));
-        assert!(trunc_long.ends_with(".bin"));
-        assert_eq!(trunc_long.chars().count(), 25);
+        for (label, fname) in [("short", "informe.pdf"), ("80ch", long_name)] {
+            let p_orig = format!(
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\Originales\{fname}"
+            );
+            let p_b24 = format!(
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\Backup\Copia 2024\{fname}"
+            );
+            let p_b25 = format!(
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\Backup\Copia 2025\{fname}"
+            );
+            let paths = vec![p_orig.clone(), p_b24.clone(), p_b25.clone()];
+            let prefix = common_dir_prefix(&paths);
+            assert_eq!(
+                prefix,
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\"
+            );
 
-        let unicode = r"D:\Años\Subcarpeta日本語\archivo_ñ_测试.txt";
-        let trunc_uni = middle_truncate_path(unicode, 28);
-        assert!(trunc_uni.contains("..."));
-        assert!(trunc_uni.ends_with(r"\archivo_ñ_测试.txt"));
-        assert!(trunc_uni.chars().count() <= 28);
+            for max_chars in [73usize, 113usize] {
+                let t_orig = truncate_path_in_group(&p_orig, &prefix, max_chars);
+                let t_b24 = truncate_path_in_group(&p_b24, &prefix, max_chars);
+                let t_b25 = truncate_path_in_group(&p_b25, &prefix, max_chars);
+
+                assert_ne!(
+                    t_orig, t_b24,
+                    "orig vs b24 must differ ({label}, max={max_chars}): {t_orig} | {t_b24}"
+                );
+                assert_ne!(
+                    t_orig, t_b25,
+                    "orig vs b25 must differ ({label}, max={max_chars}): {t_orig} | {t_b25}"
+                );
+                assert_ne!(
+                    t_b24, t_b25,
+                    "b24 vs b25 must differ ({label}, max={max_chars}): {t_b24} | {t_b25}"
+                );
+                assert!(
+                    t_orig.chars().count() <= max_chars
+                        && t_b24.chars().count() <= max_chars
+                        && t_b25.chars().count() <= max_chars,
+                    "exceeded {max_chars} ({label}): {} | {} | {}",
+                    t_orig.chars().count(),
+                    t_b24.chars().count(),
+                    t_b25.chars().count()
+                );
+            }
+        }
     }
 
     #[test]
