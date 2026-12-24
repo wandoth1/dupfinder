@@ -253,6 +253,126 @@ pub fn normalize_user_input_path(raw: &str) -> String {
     s.to_string()
 }
 
+pub fn common_dir_prefix(paths: &[String]) -> String {
+    if paths.len() < 2 {
+        return String::new();
+    }
+    let first_chars: Vec<char> = paths[0].chars().collect();
+    let mut shared_len = first_chars.len();
+
+    for path in &paths[1..] {
+        let matched = first_chars[..shared_len]
+            .iter()
+            .zip(path.chars())
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        shared_len = matched;
+        if shared_len == 0 {
+            return String::new();
+        }
+    }
+
+    let last_sep = first_chars[..shared_len]
+        .iter()
+        .rposition(|&c| c == '\\' || c == '/');
+    match last_sep {
+        Some(idx) => first_chars[..=idx].iter().collect(),
+        None => String::new(),
+    }
+}
+
+pub fn truncate_path_in_group(path: &str, common_prefix: &str, max_chars: usize) -> String {
+    let total_chars = path.chars().count();
+    if total_chars <= max_chars || max_chars < 7 {
+        return path.to_string();
+    }
+
+    if common_prefix.is_empty() || !path.starts_with(common_prefix) {
+        return middle_truncate_path(path, max_chars);
+    }
+
+    let prefix_chars: Vec<char> = common_prefix.chars().collect();
+    let rest_str = &path[common_prefix.len()..];
+    let rest_chars: Vec<char> = rest_str.chars().collect();
+
+    if let Some(sep1) = rest_chars.iter().position(|&c| c == '\\' || c == '/') {
+        let sep = rest_chars[sep1];
+        let distinct_dir: String = rest_chars[..sep1].iter().collect();
+        let after_dir_chars = &rest_chars[sep1 + 1..];
+        let after_dir: String = after_dir_chars.iter().collect();
+
+        let (mid_connector, filename) =
+            if let Some(last_sep) = after_dir_chars.iter().rposition(|&c| c == '\\' || c == '/') {
+                let name: String = after_dir_chars[last_sep + 1..].iter().collect();
+                (format!("{sep}...{sep}"), name)
+            } else {
+                (sep.to_string(), after_dir.clone())
+            };
+
+        // Case A: full common prefix + distinct dir + ... + filename fits
+        let candidate_full = format!("{common_prefix}{distinct_dir}{mid_connector}{filename}");
+        if candidate_full.chars().count() <= max_chars {
+            return candidate_full;
+        }
+
+        // Case B: inicio...\PrimeraCarpetaDistinta\...\archivo.ext (or ...\PrimeraCarpetaDistinta\...\archivo.ext)
+        let fixed_suffix = format!("{sep}{distinct_dir}{mid_connector}{filename}");
+        let fixed_len = fixed_suffix.chars().count();
+        if fixed_len + 6 <= max_chars {
+            let head_len = (max_chars - 3 - fixed_len).min(prefix_chars.len());
+            let head: String = prefix_chars[..head_len].iter().collect();
+            return format!("{head}...{fixed_suffix}");
+        }
+        if fixed_len + 3 <= max_chars {
+            return format!("...{fixed_suffix}");
+        }
+
+        // Case C: ...\PrimeraCarpetaDistinta\<middle-truncated remainder keeping filename end>
+        let anchor = format!("...{sep}{distinct_dir}{sep}");
+        let anchor_len = anchor.chars().count();
+        if anchor_len + 7 <= max_chars {
+            let rem = max_chars - anchor_len;
+            let head_rem = (rem - 3) / 3;
+            let tail_rem = rem - 3 - head_rem;
+            let r_head: String = after_dir_chars[..head_rem].iter().collect();
+            let r_tail: String = after_dir_chars[after_dir_chars.len() - tail_rem..].iter().collect();
+            return format!("{anchor}{r_head}...{r_tail}");
+        }
+
+        // Extreme fallback when distinct_dir itself is longer than max_chars
+        let lead = format!("...{sep}");
+        let lead_len = lead.chars().count();
+        if lead_len + 6 <= max_chars {
+            let budget = max_chars - lead_len - 3;
+            let d_chars: Vec<char> = distinct_dir.chars().collect();
+            let f_chars: Vec<char> = filename.chars().collect();
+            let d_take = (budget / 2).min(d_chars.len());
+            let f_take = (budget - d_take).min(f_chars.len());
+            let d_part: String = d_chars[..d_take].iter().collect();
+            let f_part: String = f_chars[f_chars.len() - f_take..].iter().collect();
+            return format!("{lead}{d_part}...{f_part}");
+        }
+        return middle_truncate_path(path, max_chars);
+    }
+
+    // Copies live in the same directory with different filenames
+    let fixed_suffix = format!("{sep_str}{rest_str}", sep_str = if prefix_chars.last() == Some(&'/') { "/" } else { "\\" });
+    let fixed_len = fixed_suffix.chars().count();
+    if fixed_len + 6 <= max_chars {
+        let head_len = (max_chars - 3 - fixed_len).min(prefix_chars.len());
+        let head: String = prefix_chars[..head_len].iter().collect();
+        return format!("{head}...{fixed_suffix}");
+    }
+    let lead = if prefix_chars.last() == Some(&'/') {
+        ".../"
+    } else {
+        "...\\"
+    };
+    let rem = max_chars.saturating_sub(lead.chars().count());
+    let truncated_rest = middle_truncate_path(rest_str, rem);
+    format!("{lead}{truncated_rest}")
+}
+
 pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
     if chars.len() <= max_chars || max_chars < 7 {
@@ -778,6 +898,55 @@ mod tests {
         assert!(is_executable_or_system_file(std::path::Path::new(r"C:\app\drv.sys")));
         assert!(!is_executable_or_system_file(std::path::Path::new(r"C:\fotos\img.jpg")));
         assert!(!is_executable_or_system_file(std::path::Path::new(r"C:\docs\readme")));
+    }
+
+    #[test]
+    fn test_truncate_path_in_group_originales_vs_backup() {
+        let long_name =
+            "documento_especificacion_tecnica_proyecto_duplicados_revision_final_2026_v01.pdf";
+        assert_eq!(long_name.chars().count(), 80);
+
+        for (label, fname) in [("short", "informe.pdf"), ("80ch", long_name)] {
+            let p_orig = format!(
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\Originales\Trimestre4\Final\{fname}"
+            );
+            let p_bak = format!(
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\Backup\Trimestre4\Final\{fname}"
+            );
+            let paths = vec![p_orig.clone(), p_bak.clone()];
+            let prefix = common_dir_prefix(&paths);
+            assert_eq!(
+                prefix,
+                r"D:\ArchivoGeneral\ProyectosEmpresa\Anio2026\DocumentacionCompartida\"
+            );
+
+            for max_chars in [73usize, 113usize] {
+                let t_orig = truncate_path_in_group(&p_orig, &prefix, max_chars);
+                let t_bak = truncate_path_in_group(&p_bak, &prefix, max_chars);
+                assert_ne!(
+                    t_orig, t_bak,
+                    "truncated copies must differ ({label}, max={max_chars}): {t_orig} vs {t_bak}"
+                );
+                assert!(
+                    t_orig.contains("Originales"),
+                    "missing Originales ({label}, max={max_chars}): {t_orig}"
+                );
+                assert!(
+                    t_bak.contains("Backup"),
+                    "missing Backup ({label}, max={max_chars}): {t_bak}"
+                );
+                assert!(
+                    t_orig.ends_with(".pdf") && t_bak.ends_with(".pdf"),
+                    "missing extension ({label}, max={max_chars}): {t_orig} | {t_bak}"
+                );
+                assert!(
+                    t_orig.chars().count() <= max_chars && t_bak.chars().count() <= max_chars,
+                    "exceeded {max_chars} ({label}): {} | {}",
+                    t_orig.chars().count(),
+                    t_bak.chars().count()
+                );
+            }
+        }
     }
 
     #[test]

@@ -12,10 +12,10 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
 use crate::deleter::{delete_files, list_available_drives, reveal_in_explorer};
 use crate::model::{
     apply_keep_newest_indices, apply_keep_oldest_indices, apply_keep_shortest_path_indices,
-    clear_selection_indices, display_clean_path, format_bytes, is_executable_or_system_file,
-    middle_truncate_path, normalize_user_input_path, prune_deleted, sort_groups, DeleteMode,
-    DeleteReport, DeleteTarget, DuplicateGroup, ScanOptions, ScanPhase, ScanProgress, ScanResult,
-    SortOrder,
+    clear_selection_indices, common_dir_prefix, display_clean_path, format_bytes,
+    is_executable_or_system_file, normalize_user_input_path, prune_deleted, sort_groups,
+    truncate_path_in_group, DeleteMode, DeleteReport, DeleteTarget, DuplicateGroup, ScanOptions,
+    ScanPhase, ScanProgress, ScanResult, SortOrder,
 };
 use crate::scanner::{is_protected_os_or_program_dir, scan_duplicates};
 
@@ -1209,6 +1209,21 @@ impl DupFinderApp {
                         group.files.len().min(INITIAL_FILES_SHOWN_PER_GROUP)
                     };
 
+                    let clean_paths: Vec<String> = group
+                        .files
+                        .iter()
+                        .map(|f| {
+                            if f.parent.is_empty() {
+                                f.name.clone()
+                            } else if f.parent.ends_with(std::path::MAIN_SEPARATOR) {
+                                format!("{}{}", f.parent, f.name)
+                            } else {
+                                format!("{}{}{}", f.parent, std::path::MAIN_SEPARATOR, f.name)
+                            }
+                        })
+                        .collect();
+                    let group_prefix = common_dir_prefix(&clean_paths);
+
                     egui::Frame::group(ui.style())
                         .inner_margin(Margin::symmetric(10, 8))
                         .corner_radius(CornerRadius::same(6))
@@ -1243,7 +1258,9 @@ impl DupFinderApp {
 
                             ui.add_space(4.0);
 
-                            for file in group.files.iter_mut().take(visible_files) {
+                            for (file_idx, file) in
+                                group.files.iter_mut().take(visible_files).enumerate()
+                            {
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add_enabled(
@@ -1254,21 +1271,11 @@ impl DupFinderApp {
                                     {
                                         selection_changed = true;
                                     }
-                                    let display_path = if file.parent.is_empty() {
-                                        file.name.clone()
-                                    } else if file.parent.ends_with(std::path::MAIN_SEPARATOR) {
-                                        format!("{}{}", file.parent, file.name)
-                                    } else {
-                                        format!(
-                                            "{}{}{}",
-                                            file.parent,
-                                            std::path::MAIN_SEPARATOR,
-                                            file.name
-                                        )
-                                    };
+                                    let display_path = &clean_paths[file_idx];
                                     let avail = (ui.available_width() - 190.0).max(120.0);
                                     let max_chars = (avail / 7.5).floor().max(16.0) as usize;
-                                    let shown_path = middle_truncate_path(&display_path, max_chars);
+                                    let shown_path =
+                                        truncate_path_in_group(display_path, &group_prefix, max_chars);
                                     let row_matches_filter =
                                         fq.map_or(true, |q| file.search_key.contains(q));
                                     let mut path_text = RichText::new(shown_path)
@@ -1279,15 +1286,19 @@ impl DupFinderApp {
                                             path_text =
                                                 path_text.color(ui.visuals().strong_text_color());
                                         } else {
-                                            path_text =
-                                                path_text.color(ui.visuals().weak_text_color());
+                                            let dimmed = if ui.visuals().dark_mode {
+                                                Color32::from_gray(140)
+                                            } else {
+                                                Color32::from_gray(105)
+                                            };
+                                            path_text = path_text.color(dimmed);
                                         }
                                     }
                                     ui.add_sized(
                                         [avail, 18.0],
                                         egui::Label::new(path_text).truncate(),
                                     )
-                                    .on_hover_text(display_clean_path(&file.path));
+                                    .on_hover_text(display_path);
 
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
