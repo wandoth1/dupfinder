@@ -240,9 +240,7 @@ pub fn format_bytes(bytes: u64) -> String {
 pub fn normalize_user_input_path(raw: &str) -> String {
     let mut s = raw.trim();
     loop {
-        let trimmed = s
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim();
+        let trimmed = s.trim_matches('"').trim();
         if trimmed.len() == s.len() {
             break;
         }
@@ -613,6 +611,53 @@ mod tests {
         assert_eq!(normalize_user_input_path(r#" "D:\Fotos" "#), r"D:\Fotos");
         assert_eq!(normalize_user_input_path(r#""c:""#), r"c:\");
         assert_eq!(normalize_user_input_path(r"D:\"), r"D:\");
+        assert_eq!(
+            normalize_user_input_path(r"D:\Fotos 'viejas'"),
+            r"D:\Fotos 'viejas'"
+        );
+        assert_eq!(
+            normalize_user_input_path(r#""D:\Fotos 'viejas'""#),
+            r"D:\Fotos 'viejas'"
+        );
+        assert_eq!(normalize_user_input_path(r"'viejas'"), r"'viejas'");
+    }
+
+    #[test]
+    fn test_clear_selection_visible_group_unchecks_non_matching_files() {
+        let base = SystemTime::UNIX_EPOCH;
+        let mut visible = DuplicateGroup {
+            id: 0,
+            hash: "0001".to_string(),
+            short_hash: "0001".to_string(),
+            size: 100,
+            files: vec![
+                make_file(
+                    r"C:\Importante\doc.pdf",
+                    "doc.pdf",
+                    r"C:\Importante",
+                    Some(base + Duration::from_secs(10)),
+                ),
+                make_file(
+                    r"C:\Backup\doc.pdf",
+                    "doc.pdf",
+                    r"C:\Backup",
+                    Some(base + Duration::from_secs(30)),
+                ),
+            ],
+        };
+        visible.files[0].selected = true;
+        visible.files[1].selected = true;
+
+        let mut hidden = sample_group();
+        hidden.id = 1;
+        hidden.hash = "0002".to_string();
+        hidden.files[0].selected = true;
+
+        let mut groups = vec![visible, hidden];
+        clear_selection_indices(&mut groups, &[0], None);
+
+        assert_eq!(groups[0].selected_count(), 0);
+        assert_eq!(groups[1].selected_count(), 1);
     }
 
     #[test]

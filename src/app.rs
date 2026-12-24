@@ -1047,14 +1047,9 @@ impl DupFinderApp {
         let is_busy = self.is_busy();
         let active_query = self.filter_text.trim().to_lowercase();
         let fq: Option<&str> = (!active_query.is_empty()).then_some(active_query.as_str());
-        let scope_label = fq.map(|_| {
-            format!(
-                "(solo archivos coincidentes en {} grupos)",
-                self.filtered_indices.len()
-            )
-        });
 
         ui.add_enabled_ui(!is_busy, |ui| {
+            // Row 1: Smart selection actions (fits cleanly even at 820 px)
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Conservar más antiguo").clicked() {
                     apply_keep_oldest_indices(&mut self.groups, &self.filtered_indices, fq);
@@ -1069,26 +1064,48 @@ impl DupFinderApp {
                     self.cache_dirty = true;
                 }
                 if ui.button("Deseleccionar").clicked() {
-                    clear_selection_indices(&mut self.groups, &self.filtered_indices, fq);
+                    clear_selection_indices(&mut self.groups, &self.filtered_indices, None);
                     self.cache_dirty = true;
                 }
-                if let Some(scope) = &scope_label {
-                    ui.label(RichText::new(scope).small().color(Color32::GRAY));
+                if fq.is_some() {
+                    ui.label(
+                        RichText::new("(solo coincidencias)")
+                            .small()
+                            .color(Color32::GRAY),
+                    )
+                    .on_hover_text(format!(
+                        "La selección inteligente solo marca archivos coincidentes con el filtro en los {} grupos visibles.",
+                        self.filtered_indices.len()
+                    ));
                 }
+            });
 
-                ui.separator();
+            ui.add_space(4.0);
 
+            // Row 2: Filter & sort controls on their own row so nothing overflows at 1120 px or 820 px
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Filtrar:");
                 let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.filter_text)
-                        .desired_width(180.0)
+                        .desired_width(220.0)
                         .hint_text("Nombre o ruta..."),
                 );
                 if filter_resp.changed() {
                     self.current_page = 0;
                     self.cache_dirty = true;
                 }
+                if fq.is_some()
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text("Limpiar filtro")
+                        .clicked()
+                {
+                    self.filter_text.clear();
+                    self.current_page = 0;
+                    self.cache_dirty = true;
+                }
 
+                ui.add_space(8.0);
                 ui.label("Ordenar:");
                 let prev_sort = self.sort_order;
                 egui::ComboBox::from_id_salt("sort_combo")
@@ -1102,6 +1119,19 @@ impl DupFinderApp {
                     sort_groups(&mut self.groups, self.sort_order);
                     self.current_page = 0;
                     self.cache_dirty = true;
+                }
+
+                if fq.is_some() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} grupos",
+                            self.filtered_indices.len(),
+                            total_groups
+                        ))
+                        .small()
+                        .color(Color32::GRAY),
+                    );
                 }
             });
         });
@@ -1243,7 +1273,7 @@ impl DupFinderApp {
                                     if !row_matches_filter {
                                         path_text = path_text.color(Color32::GRAY);
                                     }
-                                    let avail = (ui.available_width() - 180.0).max(160.0);
+                                    let avail = (ui.available_width() - 190.0).max(120.0);
                                     ui.add_sized(
                                         [avail, 18.0],
                                         egui::Label::new(path_text).truncate(),

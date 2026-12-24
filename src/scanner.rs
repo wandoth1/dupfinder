@@ -366,69 +366,115 @@ fn walk_one_dir<'scope>(
     }
 }
 
+#[derive(Debug)]
+enum PartialHashOutcome {
+    Cancelled,
+    Hashed {
+        actual_size: u64,
+        hash: [u8; 32],
+        is_full: bool,
+        file_id: Option<FileId>,
+        was_stale: bool,
+    },
+    Skipped(String),
+}
+
+#[derive(Debug)]
+enum FullHashOutcome {
+    Cancelled,
+    Hashed([u8; 32]),
+    Skipped(String),
+}
+
 fn compute_partial_or_full_hash(
     path: &Path,
     expected_size: u64,
+    effective_min_size: u64,
     cancel: &AtomicBool,
-) -> io::Result<Option<([u8; 32], bool, Option<FileId>)>> {
+) -> io::Result<PartialHashOutcome> {
     if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
+        return Ok(PartialHashOutcome::Cancelled);
     }
 
     let mut file = File::open(path)?;
-    if file.metadata()?.len() != expected_size {
-        return Ok(None);
+    let actual_size = file.metadata()?.len();
+    let was_stale = actual_size != expected_size;
+    if was_stale && actual_size < effective_min_size {
+        return Ok(PartialHashOutcome::Skipped(format!(
+            "tamaño cambió de {expected_size} B a {actual_size} B (por debajo del mínimo)"
+        )));
     }
     let file_id = get_physical_file_id(&file);
     let mut hasher = blake3::Hasher::new();
 
-    if expected_size <= SMALL_FILE_THRESHOLD {
+    if actual_size <= SMALL_FILE_THRESHOLD {
         let mut buf = [0u8; SMALL_FILE_THRESHOLD as usize];
         let mut total_read = 0u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Ok(PartialHashOutcome::Cancelled);
             }
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             total_read = total_read.saturating_add(n as u64);
-            if total_read > expected_size {
-                return Ok(None);
+            if total_read > actual_size {
+                return Ok(PartialHashOutcome::Skipped(
+                    "archivo modificado durante la lectura".to_string(),
+                ));
             }
             hasher.update(&buf[..n]);
         }
-        if total_read != expected_size {
-            return Ok(None);
+        if total_read != actual_size {
+            return Ok(PartialHashOutcome::Skipped(
+                "archivo modificado durante la lectura".to_string(),
+            ));
         }
-        return Ok(Some((*hasher.finalize().as_bytes(), true, file_id)));
+        return Ok(PartialHashOutcome::Hashed {
+            actual_size,
+            hash: *hasher.finalize().as_bytes(),
+            is_full: true,
+            file_id,
+            was_stale,
+        });
     }
 
     let mut head = [0u8; PARTIAL_CHUNK_SIZE];
     file.read_exact(&mut head)?;
     hasher.update(&head);
 
-    file.seek(SeekFrom::Start(expected_size - PARTIAL_CHUNK_SIZE as u64))?;
+    file.seek(SeekFrom::Start(actual_size - PARTIAL_CHUNK_SIZE as u64))?;
     let mut tail = [0u8; PARTIAL_CHUNK_SIZE];
     file.read_exact(&mut tail)?;
     hasher.update(&tail);
 
-    if file.metadata()?.len() != expected_size {
-        return Ok(None);
+    if file.metadata()?.len() != actual_size {
+        return Ok(PartialHashOutcome::Skipped(
+            "archivo modificado durante la lectura".to_string(),
+        ));
     }
 
-    Ok(Some((*hasher.finalize().as_bytes(), false, file_id)))
+    Ok(PartialHashOutcome::Hashed {
+        actual_size,
+        hash: *hasher.finalize().as_bytes(),
+        is_full: false,
+        file_id,
+        was_stale,
+    })
 }
 
 fn compute_full_hash(
     path: &Path,
     expected_size: u64,
     cancel: &AtomicBool,
-) -> io::Result<Option<[u8; 32]>> {
+) -> io::Result<FullHashOutcome> {
     let mut file = File::open(path)?;
-    if file.metadata()?.len() != expected_size {
-        return Ok(None);
+    let actual_size = file.metadata()?.len();
+    if actual_size != expected_size {
+        return Ok(FullHashOutcome::Skipped(format!(
+            "tamaño cambió de {expected_size} B a {actual_size} B durante la verificación completa"
+        )));
     }
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; FULL_HASH_BUF_SIZE];
@@ -436,7 +482,7 @@ fn compute_full_hash(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Ok(FullHashOutcome::Cancelled);
         }
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -444,16 +490,20 @@ fn compute_full_hash(
         }
         total_read = total_read.saturating_add(n as u64);
         if total_read > expected_size {
-            return Ok(None);
+            return Ok(FullHashOutcome::Skipped(
+                "archivo modificado durante la verificación completa".to_string(),
+            ));
         }
         hasher.update(&buf[..n]);
     }
 
     if total_read != expected_size {
-        return Ok(None);
+        return Ok(FullHashOutcome::Skipped(
+            "archivo modificado durante la verificación completa".to_string(),
+        ));
     }
 
-    Ok(Some(*hasher.finalize().as_bytes()))
+    Ok(FullHashOutcome::Hashed(*hasher.finalize().as_bytes()))
 }
 
 fn build_duplicate_file(
@@ -576,29 +626,65 @@ pub fn scan_duplicates(
         .store(size_candidates.len(), Ordering::Relaxed);
     progress.set_phase(ScanPhase::PartialHashing);
 
-    type PartialItem = (
-        u64,
-        [u8; 32],
-        bool,
-        Option<FileId>,
-        PathBuf,
-        Option<SystemTime>,
-        Option<SystemTime>,
-    );
-    let partial_results: Vec<Result<Option<PartialItem>, String>> = size_candidates
+    enum PartialResultItem {
+        Cancelled,
+        Hashed {
+            actual_size: u64,
+            hash: [u8; 32],
+            is_full: bool,
+            file_id: Option<FileId>,
+            path: PathBuf,
+            modified: Option<SystemTime>,
+            created: Option<SystemTime>,
+            stale_notice: Option<String>,
+        },
+        Error(String),
+    }
+
+    let partial_results: Vec<PartialResultItem> = size_candidates
         .into_par_iter()
-        .map(|(size, path, modified, created)| {
+        .map(|(expected_size, path, modified, created)| {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
+                return PartialResultItem::Cancelled;
             }
-            let res = compute_partial_or_full_hash(&path, size, cancel);
+            let res = compute_partial_or_full_hash(&path, expected_size, effective_min_size, cancel);
             progress.hashed_files.fetch_add(1, Ordering::Relaxed);
             match res {
-                Ok(Some((hash, is_full, file_id))) => {
-                    Ok(Some((size, hash, is_full, file_id, path, modified, created)))
+                Ok(PartialHashOutcome::Hashed {
+                    actual_size,
+                    hash,
+                    is_full,
+                    file_id,
+                    was_stale,
+                }) => {
+                    let stale_notice = if was_stale {
+                        Some(format!(
+                            "{}: tamaño en directorio desactualizado ({expected_size} B → real {actual_size} B); reagrupado por tamaño real",
+                            display_clean_path(&path)
+                        ))
+                    } else {
+                        None
+                    };
+                    PartialResultItem::Hashed {
+                        actual_size,
+                        hash,
+                        is_full,
+                        file_id,
+                        path,
+                        modified,
+                        created,
+                        stale_notice,
+                    }
                 }
-                Ok(None) => Ok(None),
-                Err(err) => Err(format!("{}: {err}", display_clean_path(&path))),
+                Ok(PartialHashOutcome::Skipped(reason)) => PartialResultItem::Error(format!(
+                    "{}: omitido ({reason})",
+                    display_clean_path(&path)
+                )),
+                Ok(PartialHashOutcome::Cancelled) => PartialResultItem::Cancelled,
+                Err(err) => PartialResultItem::Error(format!(
+                    "{}: {err}",
+                    display_clean_path(&path)
+                )),
             }
         })
         .collect();
@@ -620,14 +706,26 @@ pub fn scan_duplicates(
     let mut partial_buckets: HashMap<(u64, [u8; 32]), (bool, Vec<BucketEntry>)> = HashMap::new();
     for item in partial_results {
         match item {
-            Ok(Some((size, hash, is_full, file_id, path, modified, created))) => {
+            PartialResultItem::Hashed {
+                actual_size,
+                hash,
+                is_full,
+                file_id,
+                path,
+                modified,
+                created,
+                stale_notice,
+            } => {
+                if let Some(notice) = stale_notice {
+                    push_error(&mut errors, progress, notice);
+                }
                 let entry = partial_buckets
-                    .entry((size, hash))
+                    .entry((actual_size, hash))
                     .or_insert_with(|| (is_full, Vec::new()));
                 entry.1.push((file_id, path, modified, created));
             }
-            Ok(None) => {}
-            Err(msg) => push_error(&mut errors, progress, msg),
+            PartialResultItem::Cancelled => {}
+            PartialResultItem::Error(msg) => push_error(&mut errors, progress, msg),
         }
     }
 
@@ -683,8 +781,14 @@ pub fn scan_duplicates(
                 let res = compute_full_hash(&path, size, cancel);
                 progress.hashed_files.fetch_add(1, Ordering::Relaxed);
                 match res {
-                    Ok(Some(hash)) => Ok(Some((size, hash, path, modified, created))),
-                    Ok(None) => Ok(None),
+                    Ok(FullHashOutcome::Hashed(hash)) => {
+                        Ok(Some((size, hash, path, modified, created)))
+                    }
+                    Ok(FullHashOutcome::Skipped(reason)) => Err(format!(
+                        "{}: omitido ({reason})",
+                        display_clean_path(&path)
+                    )),
+                    Ok(FullHashOutcome::Cancelled) => Ok(None),
                     Err(err) => Err(format!("{}: {err}", display_clean_path(&path))),
                 }
             })
@@ -994,6 +1098,44 @@ mod tests {
         assert!(unique.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("protegida"));
+    }
+
+    #[test]
+    fn stale_directory_size_regroups_with_actual_size_and_reports() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("changed.bin");
+        let real_data = b"actual content after hardlink write";
+        fs::write(&path, real_data).unwrap();
+        let real_len = real_data.len() as u64;
+        let expected_hash = *blake3::hash(real_data).as_bytes();
+        let cancel = AtomicBool::new(false);
+
+        // Stale size (1000) differs from real size (35), still >= min_size (1)
+        let outcome = compute_partial_or_full_hash(&path, 1000, 1, &cancel).unwrap();
+        match outcome {
+            PartialHashOutcome::Hashed {
+                actual_size,
+                hash,
+                is_full,
+                was_stale,
+                ..
+            } => {
+                assert_eq!(actual_size, real_len);
+                assert_eq!(hash, expected_hash);
+                assert!(is_full);
+                assert!(was_stale);
+            }
+            other => panic!("Expected Hashed with was_stale=true, got {other:?}"),
+        }
+
+        // Stale size (1000) drops below min_size (100) -> explicitly Skipped (never silently dropped)
+        let skipped = compute_partial_or_full_hash(&path, 1000, 100, &cancel).unwrap();
+        match skipped {
+            PartialHashOutcome::Skipped(reason) => {
+                assert!(reason.contains("tamaño cambió"));
+            }
+            other => panic!("Expected Skipped, got {other:?}"),
+        }
     }
 
     #[test]
